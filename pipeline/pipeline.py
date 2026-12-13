@@ -2,29 +2,32 @@
 Предметна область: контроль якості на виробничій лінії (камера над конвеєром).
 Запуск з кореня репозиторію: python pipeline/pipeline.py
 Вхід: data/source.mp4
-Вихід: data/reference.mkv, data/out/*.mp4, results/encoding.csv
+Вихід: data/reference.mkv, data/out/*.mp4, results/encoding.csv,
+      results/people.csv
 """
 import csv
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
 import cv2
 
+sys.path.insert(0, "ai")  # модуль ai/detect.py
+from detect import Detector, crop  # noqa: E402
+
 SRC = Path("data/source.mp4")
 REF = Path("data/reference.mkv")  # еталон: перетворені кадри без втрат
 OUT = Path("data/out")
-CSV_FILE = Path("results/encoding.csv")
+# ENCODING_CSV дозволяє не перезаписувати results/encoding.csv ЛР 2
+CSV_FILE = Path(os.environ.get("ENCODING_CSV", "results/encoding.csv"))
 
 # Параметри перетворення (ЛР 1: камера 20 кадр/с, реєстр даних)
 WIDTH, HEIGHT, FPS = 1280, 720, 20
 SECONDS = 20  # тривалість фрагмента для порівняння, с
 DEPTH = 24  # біт на піксель нестисненого кадру (BGR)
-
-# Зона контролю: частка кадру, що лишається після обрізання (x0, y0, x1, y1)
-ROI = (0.15, 0.15, 0.85, 0.85)
 
 os.environ.setdefault("SVT_LOG", "1")  # без службових повідомлень SVT-AV1
 
@@ -37,18 +40,29 @@ VARIANTS = [
 ]
 
 
-def process(frame, t):
-    """Перетворення одного кадру. У ЛР 4 сюди підключається модель ONNX.
+MODEL, THREADS = "float32", 1  # після кроку 4 — варіант з ADR-0007
+ANALYSIS_FPS = 2  # частота аналізу f_а, кадр/с
+DETECTOR = Detector(MODEL, THREADS)
+state = {"boxes": [], "rows": []}  # останній результат і журнал
 
-    Обрізання до зони контролю на кадрі джерела (до зменшення, без
-    збільшення) зі збереженням співвідношення сторін 16:9.
-    """
+
+def process(frame, t):
+    """Перетворення кадру: обрізання до зони контролю (ЛР 2), виявлення
+    виробів моделлю ONNX (ЛР 4) і накладання результату."""
+    frame = crop(frame)  # зона контролю, на кадрі джерела
+    if round(t * FPS) % (FPS // ANALYSIS_FPS) == 0:  # кадр аналізу
+        start = time.perf_counter()
+        state["boxes"] = DETECTOR(frame)
+        state["rows"].append((f"{t:.2f}", len(state["boxes"]),
+                              round(1000 * (time.perf_counter() - start))))
     h, w = frame.shape[:2]
-    x0, y0, x1, y1 = ROI
-    frame = frame[int(h * y0):int(h * y1), int(w * x0):int(w * x1)].copy()
+    for y0, x0, y1, x1 in state["boxes"]:  # рамки — між аналізами
+        cv2.rectangle(frame, (int(x0 * w), int(y0 * h)),
+                      (int(x1 * w), int(y1 * h)), (0, 255, 0), 3)
     # мітка часу запису; вбудовані шрифти OpenCV — лише латиниця
-    cv2.putText(frame, f"{t:6.2f} s", (20, 50), cv2.FONT_HERSHEY_SIMPLEX,
-                1.2, (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.putText(frame, f"{t:6.2f} s product: {len(state['boxes'])}",
+                (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255, 255, 255),
+                2, cv2.LINE_AA)
     return frame
 
 
@@ -124,6 +138,9 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     CSV_FILE.parent.mkdir(parents=True, exist_ok=True)
     frames = transform()
+    with open("results/people.csv", "w", newline="") as f:
+        csv.writer(f).writerows(
+            [("t_s", "people", "frame_ms")] + state["rows"])
     duration = frames / FPS
     raw_kbps = WIDTH * HEIGHT * FPS * DEPTH / 1000
     print(f"Еталон: {frames} кадрів, {duration:.1f} с, "
